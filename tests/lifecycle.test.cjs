@@ -133,7 +133,12 @@ test('postpone and skip preserve task history and repeat only once', async () =>
   q.postponeTask(root.id); const moved = await q.getTaskById(root.id);
   assert.ok(moved.scheduledDate > q.getAppToday());
   assert.equal((await q.getSubtasksByParent(root.id))[0].scheduledDate, moved.scheduledDate);
-  q.skipTask(root.id); q.skipTask(root.id); q.rolloverTo('2026-11-01');
+  q.skipTask(root.id);
+  q.skipTask(root.id);
+
+  const rolloverDate = new Date(`${moved.scheduledDate}T12:00:00`);
+  rolloverDate.setDate(rolloverDate.getDate() + 2);
+  q.rolloverTo(rolloverDate.toISOString().slice(0, 10));
   assert.ok((await q.getTaskById(root.id)).skippedAt);
   assert.equal(sqlite.prepare("SELECT count(*) n FROM task_history WHERE action='skipped'").get().n, 1);
   assert.equal(sqlite.prepare('SELECT count(*) n FROM tasks WHERE parent_id IS NULL AND recurrence_type = ?').get('daily').n, 3); // skipped, next, rolled next

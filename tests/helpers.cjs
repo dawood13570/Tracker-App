@@ -25,10 +25,17 @@ async function fixture(beforeUpgrade) {
     stdin: { contents: "export * from './src/db/occurrencePlanning'; export * from './src/db/quantityPlanning'; export * from './src/engine/quantityPlan'; export * from './src/db/backup'; export * from './src/db/queries'; export * from './src/db/lifecycle'; export * from './src/utils/date'; export { useStore } from './src/store/useStore';", resolveDir: process.cwd(), loader: 'ts' },
     bundle: true, platform: 'node', format: 'cjs', packages: 'external', write: false,
     plugins: [{ name: 'native-adapter', setup(b) {
-      b.onLoad({ filter: /src\/db\/client\.ts$/ }, () => ({ contents: 'export const db = globalThis.__auditDb; export const expoDb = globalThis.__auditNative;', loader: 'ts' }));
-      b.onLoad({ filter: /src\/store\/storage\.ts$/ }, () => ({ contents: 'export const settingsStorage = { getItem: k => globalThis.__auditStorage.get(k) ?? null, setItem: (k,v) => globalThis.__auditStorage.set(k,v), removeItem: k => globalThis.__auditStorage.delete(k) };', loader: 'ts' }));
+      b.onLoad({ filter: /src[\\/]db[\\/]client\.ts$/ }, () => ({ contents: 'export const db = globalThis.__auditDb; export const expoDb = globalThis.__auditNative;', loader: 'ts' }));
+      b.onLoad({ filter: /src[\\/]store[\\/]storage\.ts$/ }, () => ({ contents: 'export const settingsStorage = { getItem: k => globalThis.__auditStorage.get(k) ?? null, setItem: (k,v) => globalThis.__auditStorage.set(k,v), removeItem: k => globalThis.__auditStorage.delete(k) };', loader: 'ts' }));
     } }],
+
   })).outputFiles[0].text;
+
+  console.log(
+    'Expo SQLite imports in test bundle:',
+    [...bundle.matchAll(/require\(["']expo-sqlite[^"']*["']\)/g)].map(m => m[0])
+  );
+
   const m = new Module(process.cwd() + '/test-runtime.cjs', module); m.paths = module.paths; m._compile(bundle, process.cwd() + '/test-runtime.cjs');
   return { q: m.exports, sqlite, close: () => sqlite.close() };
 }
