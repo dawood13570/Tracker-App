@@ -2,12 +2,12 @@ import { isOccurrenceGoal, occurrenceSchedule } from './occurrencePlanning';
 import { bankRoot, planRoot, readPlanData } from './planData';
 import { isQuantityGoal, reconcileQuantityGoal } from './quantityPlanning';
 /** Synchronous transactions are intentional: Expo Drizzle commits before an async callback resumes. */
-import { and, eq, isNull, lt, sql } from 'drizzle-orm';
 import { addDays, differenceInCalendarDays, parseISO } from 'date-fns';
-import { db } from './client';
-import { tasks, progressLogs, taskTags, taskHistory, surplusCredits } from './schema';
+import { and, eq, gt, isNull, lt, lte, sql } from 'drizzle-orm';
 import { getNextOccurrence } from '../engine/recurrence';
 import { getAppToday, getLocalDateString } from '../utils/date';
+import { db } from './client';
+import { progressLogs, surplusCredits, taskHistory, tasks, taskTags } from './schema';
 
 type Task = typeof tasks.$inferSelect;
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
@@ -156,6 +156,43 @@ function setCompletion(tx: Tx, task: Task, completed: boolean) {
   refreshAncestors(tx, { ...task, isCompleted: completed });
 }
 export function getAggregateProgress(id: number) { return db.transaction(tx => row(tx, id)?.planSummary ? row(tx, id)!.currentProgress ?? 0 : generated(tx, id).length ? effective(tx, id) : progress(tx, id)); }
+export function getAggregateProgressMap(ids: number[]): Record<number, number> {
+  if (ids.length === 0) return {};
+  const all = db.select().from(tasks).all();
+  const byId = new Map(all.map(t => [t.id, t]));
+  const kids = new Map<number, number[]>();
+  for (const t of all) {
+    if (t.sourceTaskId == null) continue;
+    const list = kids.get(t.sourceTaskId);
+    if (list) list.push(t.id); else kids.set(t.sourceTaskId, [t.id]);
+  }
+  const total = new Map<number, number>();
+  const carry = new Map<number, number>();
+  const sums = db.select({
+    taskId: progressLogs.taskId,
+    total: sql<number>`coalesce(sum(${progressLogs.amount}), 0)`,
+    carry: sql<number>`coalesce(sum(case when ${progressLogs.kind} = 'carry' then ${progressLogs.amount} else 0 end), 0)`,
+  }).from(progressLogs).groupBy(progressLogs.taskId).all();
+  for (const r of sums) {
+    if (r.taskId == null) continue;
+    total.set(r.taskId, Number(r.total));
+    carry.set(r.taskId, Number(r.carry));
+  }
+  const effective = (id: number, seen: Set<number>): number => {
+    if (seen.has(id)) throw new Error('A task cannot be its own ancestor.');
+    const next = new Set(seen).add(id);
+    return (total.get(id) ?? 0) - (carry.get(id) ?? 0)
+      + (kids.get(id) ?? []).reduce((n, c) => n + effective(c, next), 0);
+  };
+  const out: Record<number, number> = {};
+  for (const id of ids) {
+    const t = byId.get(id);
+    out[id] = t?.planSummary ? t.currentProgress ?? 0
+      : kids.has(id) ? effective(id, new Set())
+      : total.get(id) ?? 0;
+  }
+  return out;
+}
 export function changeTaskCompletion(id: number, completed?: boolean) {
   return db.transaction(tx => {
     const task = row(tx, id);
@@ -200,8 +237,14 @@ export function commitProgressAction(id: number, value: number, ownerId: number,
 /** Covered occurrences can advance their repeat without fabricating a completion log. */
 export function advanceCoveredRepeats(today = getAppToday()) {
   db.transaction(tx => {
-    for (const task of tx.select().from(tasks).all()) {
-      if (task.scope === 'daily' && task.scheduledDate <= today && !task.skippedAt && (task.bankCovered ?? 0) > 0 && (task.currentProgress ?? 0) + task.bankCovered >= (task.totalProgress ?? Infinity)) repeat(tx, { ...task, isCompleted: true });
+    const candidates = tx.select().from(tasks).where(and(
+      eq(tasks.scope, 'daily'),
+      lte(tasks.scheduledDate, today),
+      isNull(tasks.skippedAt),
+      gt(tasks.bankCovered, 0),
+    )).all();
+    for (const task of candidates) {
+      if ((task.currentProgress ?? 0) + (task.bankCovered ?? 0) >= (task.totalProgress ?? Infinity)) repeat(tx, { ...task, isCompleted: true });
     }
   });
 }

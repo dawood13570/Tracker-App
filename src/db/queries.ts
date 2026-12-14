@@ -1,9 +1,3 @@
-import { withNoteOrigin, isGeneratedNote } from '../engine/noteOrigin';
-import { isOccurrenceGoal, reconcileOccurrencePlans, occurrenceSchedule } from './occurrencePlanning';
-import { reconcileQuantityPlans, reconcileQuantityGoal, isQuantityGoal } from './quantityPlanning';
-import { planRoot } from './planData';
-import { changeTaskCompletion, changeProgress, addProgress, deleteTaskTree, copyMilestones, getAggregateProgress, advanceCoveredRepeats } from './lifecycle';
-import { getAppToday } from '../utils/date';
 import { calculateHabitStreak } from '@/engine/streaks';
 import {
   addDays,
@@ -19,8 +13,14 @@ import {
   startOfYear,
 } from 'date-fns';
 import type { InferInsertModel } from 'drizzle-orm';
-import { and, desc, eq, gte, inArray, isNotNull, isNull, lt, lte, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, isNotNull, isNull, lt, lte, or, sql } from 'drizzle-orm';
+import { isGeneratedNote, withNoteOrigin } from '../engine/noteOrigin';
+import { getAppToday } from '../utils/date';
 import { db } from './client';
+import { addProgress, advanceCoveredRepeats, changeProgress, changeTaskCompletion, copyMilestones, deleteTaskTree, getAggregateProgress } from './lifecycle';
+import { isOccurrenceGoal, occurrenceSchedule, reconcileOccurrencePlans } from './occurrencePlanning';
+import { dbVersion, planRoot } from './planData';
+import { isQuantityGoal, reconcileQuantityGoal, reconcileQuantityPlans } from './quantityPlanning';
 import {
   activities,
   activityLogs,
@@ -35,9 +35,9 @@ import {
   progressLogs,
   pursuits,
   tags,
+  taskHistory,
   tasks,
   taskTags,
-  taskHistory,
 } from './schema';
 
 export type TaskRow = typeof tasks.$inferSelect;
@@ -149,15 +149,20 @@ export async function getRolloverCandidates(todayStr: string): Promise<TaskRow[]
 export async function applyRolloverMutations(
   mutations: Array<{ id: number; scheduledDate: string; procrastinationCount: number }>
 ): Promise<void> {
-  for (const mutation of mutations) {
-    await db
-      .update(tasks)
-      .set({
-        scheduledDate: mutation.scheduledDate,
-        procrastinationCount: mutation.procrastinationCount,
-      })
-      .where(eq(tasks.id, mutation.id));
-  }
+  if (mutations.length === 0) return;
+
+  // One transaction avoids exposing a partially-applied rollover batch.
+  db.transaction((tx) => {
+    for (const mutation of mutations) {
+      tx.update(tasks)
+        .set({
+          scheduledDate: mutation.scheduledDate,
+          procrastinationCount: mutation.procrastinationCount,
+        })
+        .where(eq(tasks.id, mutation.id))
+        .run();
+    }
+  });
 }
 
 export async function insertProgressLog(data: NewProgressLog) {
@@ -235,14 +240,33 @@ export async function getEventsForDateRange(startDate: string, endDate: string):
 }
 
 async function ancestorAllocation(task: TaskRow, date: string): Promise<TaskRow | undefined> {
+  // Walk the source chain once, then look up all possible daily allocations in one query.
+  const ancestorIds: number[] = [];
   const seen = new Set<number>();
   let current: TaskRow | null = task;
+
   while (current && !seen.has(current.id)) {
     seen.add(current.id);
-    const existing = await db.select().from(tasks).where(and(eq(tasks.sourceTaskId, current.id), eq(tasks.scope, 'daily'), eq(tasks.scheduledDate, date))).get();
-    if (existing && current.id !== task.id) return existing;
+    ancestorIds.push(current.id);
     current = current.sourceTaskId == null ? null : await getTaskById(current.sourceTaskId);
   }
+
+  const eligibleIds = ancestorIds.slice(1);
+  if (eligibleIds.length === 0) return undefined;
+
+  const allocations = await db.select().from(tasks).where(and(
+    inArray(tasks.sourceTaskId, eligibleIds),
+    eq(tasks.scope, 'daily'),
+    eq(tasks.scheduledDate, date),
+  ));
+  const bySource = new Map(allocations.map((row) => [row.sourceTaskId, row]));
+
+  // Preserve the old nearest-ancestor-first selection rule.
+  for (const ancestorId of eligibleIds) {
+    const allocation = bySource.get(ancestorId);
+    if (allocation) return allocation;
+  }
+  return undefined;
 }
 
 export async function decomposeWeeklyProgressionToDaily(
@@ -341,40 +365,41 @@ export type HabitWithStatus = {
 
 export async function getHabitsByDate(date: string): Promise<HabitWithStatus[]> {
   const allHabits = await db.select().from(habits).where(lte(sql`date(${habits.createdAt})`, date));
-  const targetDate = parseISO(date);
+  if (allHabits.length === 0) return [];
 
+  const targetDate = parseISO(date);
   const weekStart = format(startOfWeek(targetDate, { weekStartsOn: 1 }), 'yyyy-MM-dd');
   const weekEnd = format(endOfWeek(targetDate, { weekStartsOn: 1 }), 'yyyy-MM-dd');
+  const habitIds = allHabits.map((habit) => habit.id);
 
-  const habitsWithStatus = await Promise.all(
-    allHabits.map(async (habit): Promise<HabitWithStatus> => {
-      const allLogs = await db
-        .select({ date: habitLogs.date })
-        .from(habitLogs)
-        .where(and(eq(habitLogs.habitId, habit.id), lte(habitLogs.date, date)));
+  // Fetch history for every visible habit in one round trip instead of one query per habit.
+  const logs = await db
+    .select({ habitId: habitLogs.habitId, date: habitLogs.date })
+    .from(habitLogs)
+    .where(and(inArray(habitLogs.habitId, habitIds), lte(habitLogs.date, date)));
 
-      const logDates = allLogs.map((l) => l.date);
-      const isCompletedToday = logDates.includes(date);
-      const streak = calculateHabitStreak(habit, logDates, date);
+  const datesByHabit = new Map<number, string[]>();
+  for (const log of logs) {
+    const dates = datesByHabit.get(log.habitId);
+    if (dates) dates.push(log.date);
+    else datesByHabit.set(log.habitId, [log.date]);
+  }
 
-      if (habit.cadenceType === 'daily') {
-        return { ...habit, isCompletedToday, streak };
-      }
+  return allHabits.map((habit): HabitWithStatus => {
+    const logDates = datesByHabit.get(habit.id) ?? [];
+    const isCompletedToday = logDates.includes(date);
+    const streak = calculateHabitStreak(habit, logDates, date);
 
-      const weekLogs = logDates.filter((d) => d >= weekStart && d <= weekEnd);
+    if (habit.cadenceType === 'daily') return { ...habit, isCompletedToday, streak };
 
-      return {
-        ...habit,
-        isCompletedToday,
-        streak,
-        weeklyProgress: {
-          current: weekLogs.length,
-          target: habit.cadenceTarget ?? 0,
-        },
-      };
-    })
-  );
-  return habitsWithStatus;
+    const weekLogs = logDates.filter((d) => d >= weekStart && d <= weekEnd);
+    return {
+      ...habit,
+      isCompletedToday,
+      streak,
+      weeklyProgress: { current: weekLogs.length, target: habit.cadenceTarget ?? 0 },
+    };
+  });
 }
 
 export async function getHabitStreak(habitId: number, today: string): Promise<number> {
@@ -645,16 +670,37 @@ export type ActivityLogWithDetails = ActivityLogRow & {
 async function attachTagsToLogs(
   rows: (ActivityLogRow & { activityTitle: string })[]
 ): Promise<ActivityLogWithDetails[]> {
-  return Promise.all(
-    rows.map(async (row) => {
-      const [masterTags, logTags] = await Promise.all([
-        db.select({ tagId: activityTags.tagId }).from(activityTags).where(eq(activityTags.activityId, row.activityId)),
-        db.select({ tagId: activityLogTags.tagId }).from(activityLogTags).where(eq(activityLogTags.logId, row.id)),
-      ]);
-      const tagIds = Array.from(new Set([...masterTags.map((t) => t.tagId), ...logTags.map((t) => t.tagId)]));
-      return { ...row, tagIds };
-    })
-  );
+  if (rows.length === 0) return [];
+
+  const activityIds = [...new Set(rows.map((row) => row.activityId))];
+  const logIds = rows.map((row) => row.id);
+  const [masterTags, logTags] = await Promise.all([
+    db.select({ activityId: activityTags.activityId, tagId: activityTags.tagId })
+      .from(activityTags).where(inArray(activityTags.activityId, activityIds)),
+    db.select({ logId: activityLogTags.logId, tagId: activityLogTags.tagId })
+      .from(activityLogTags).where(inArray(activityLogTags.logId, logIds)),
+  ]);
+
+  const masterByActivity = new Map<number, Set<number>>();
+  for (const tag of masterTags) {
+    const set = masterByActivity.get(tag.activityId) ?? new Set<number>();
+    set.add(tag.tagId);
+    masterByActivity.set(tag.activityId, set);
+  }
+  const logById = new Map<number, Set<number>>();
+  for (const tag of logTags) {
+    const set = logById.get(tag.logId) ?? new Set<number>();
+    set.add(tag.tagId);
+    logById.set(tag.logId, set);
+  }
+
+  return rows.map((row) => ({
+    ...row,
+    tagIds: [...new Set([
+      ...(masterByActivity.get(row.activityId) ?? []),
+      ...(logById.get(row.id) ?? []),
+    ])],
+  }));
 }
 
 export async function getActivityLogsForDate(date: string): Promise<ActivityLogWithDetails[]> {
@@ -700,7 +746,34 @@ export async function searchActivityLogs(params: {
   text?: string;
   tagIds?: number[];
 }): Promise<ActivityLogWithDetails[]> {
-  const rows = await db
+  const conditions = [];
+  const q = params.text?.trim().toLowerCase();
+  const tagIds = [...new Set(params.tagIds ?? [])];
+  // SQLite's built-in lower() is ASCII-only; retain JS matching for non-ASCII queries.
+  const needsUnicodeTextFilter = Boolean(q && !/^[\x00-\x7F]*$/.test(q));
+
+  if (q && !needsUnicodeTextFilter) {
+    // Escape LIKE wildcards so this remains a literal substring search, like String.includes.
+    const pattern = `%${q.replace(/[\\%_]/g, '\\$&')}%`;
+    conditions.push(sql`(
+      lower(${activities.title}) LIKE ${pattern} ESCAPE '\\'
+      OR lower(coalesce(${activityLogs.note}, '')) LIKE ${pattern} ESCAPE '\\'
+    )`);
+  }
+
+  if (tagIds.length > 0) {
+    const logsWithTag = db.select({ logId: activityLogTags.logId })
+      .from(activityLogTags).where(inArray(activityLogTags.tagId, tagIds));
+    const activitiesWithTag = db.select({ activityId: activityTags.activityId })
+      .from(activityTags).where(inArray(activityTags.tagId, tagIds));
+    const tagCondition = or(
+      inArray(activityLogs.id, logsWithTag),
+      inArray(activityLogs.activityId, activitiesWithTag),
+    );
+    if (tagCondition) conditions.push(tagCondition);
+  }
+
+  const query = db
     .select({
       id: activityLogs.id,
       activityId: activityLogs.activityId,
@@ -710,19 +783,19 @@ export async function searchActivityLogs(params: {
       activityTitle: activities.title,
     })
     .from(activityLogs)
-    .innerJoin(activities, eq(activityLogs.activityId, activities.id))
+    .innerJoin(activities, eq(activityLogs.activityId, activities.id));
+
+  const rows = await query
+    .where(conditions.length ? and(...conditions) : undefined)
     .orderBy(desc(activityLogs.date), desc(activityLogs.createdAt));
-
   const withTags = await attachTagsToLogs(rows);
-  const q = params.text?.trim().toLowerCase();
-  const tagIds = params.tagIds ?? [];
 
-  return withTags.filter((row) => {
-    const matchesText =
-      !q || row.activityTitle.toLowerCase().includes(q) || (row.note ?? '').toLowerCase().includes(q);
-    const matchesTags = tagIds.length === 0 || tagIds.some((t) => row.tagIds.includes(t));
-    return matchesText && matchesTags;
-  });
+  if (needsUnicodeTextFilter && q) {
+    return withTags.filter((row) =>
+      row.activityTitle.toLowerCase().includes(q) || (row.note ?? '').toLowerCase().includes(q)
+    );
+  }
+  return withTags;
 }
 
 export async function findActivityByTitle(title: string): Promise<ActivityRow | null> {
@@ -937,37 +1010,40 @@ export async function getProjectedRunDates(
   const remaining = target - completedCount;
   if (remaining <= 0) return [];
 
-  const children = await getChildTasks(parentTask.id);
-  const existingPending = children.filter((c) => !c.isCompleted && c.scope === 'daily');
-
-  const latestChild =
-    children.length > 0
-      ? children.reduce((latest, c) => (c.scheduledDate > latest.scheduledDate ? c : latest))
-      : null;
+  const [latestResult, existingPending] = await Promise.all([
+    db.select({ latestDate: sql<string | null>`max(${tasks.scheduledDate})` })
+      .from(tasks).where(eq(tasks.sourceTaskId, parentTask.id)),
+    db.select({ scheduledDate: tasks.scheduledDate })
+      .from(tasks)
+      .where(and(
+        eq(tasks.sourceTaskId, parentTask.id),
+        eq(tasks.isCompleted, false),
+        eq(tasks.scope, 'daily'),
+        gte(tasks.scheduledDate, fromDateStr),
+        lte(tasks.scheduledDate, periodEndStr),
+      )),
+  ]);
+  const latestDate = latestResult[0]?.latestDate ?? null;
 
   const interval = calculatePacingInterval(parentTask, fromDateStr, periodEndStr, remaining);
 
   const dates: string[] = [];
   let needed = remaining;
 
-  for (const p of existingPending) {
-    if (p.scheduledDate >= fromDateStr && p.scheduledDate <= periodEndStr) {
-      dates.push(p.scheduledDate);
-      needed--;
-    }
+  for (const pending of existingPending) {
+    dates.push(pending.scheduledDate);
+    needed--;
   }
 
-  let cursor =
-    latestChild && latestChild.scheduledDate >= fromDateStr
-      ? parseISO(latestChild.scheduledDate)
-      : parseISO(fromDateStr);
+  const hasLatestChild = latestDate != null;
+  let cursor = latestDate && latestDate >= fromDateStr
+    ? parseISO(latestDate)
+    : parseISO(fromDateStr);
 
-  if (!latestChild || latestChild.scheduledDate < fromDateStr) {
-    if (needed > 0 && fromDateStr <= periodEndStr) {
-      if (!dates.includes(fromDateStr)) {
-        dates.push(fromDateStr);
-        needed--;
-      }
+  if (!hasLatestChild || latestDate! < fromDateStr) {
+    if (needed > 0 && fromDateStr <= periodEndStr && !dates.includes(fromDateStr)) {
+      dates.push(fromDateStr);
+      needed--;
     }
   }
 
@@ -1076,15 +1152,23 @@ export async function decomposeOccurrenceGoalToTier(
 }
 
 let decompositionInFlight: Promise<void> | null = null;
+let cleanRun: { date: string; version: number } | null = null;
 
 export async function ensureDailyDecompositionForDate(dateStr: string): Promise<void> {
   if (decompositionInFlight) { await decompositionInFlight; return ensureDailyDecompositionForDate(dateStr); }
+  // Nothing was written since the last fully clean run for this date: nothing to do.
+  if (cleanRun && cleanRun.date === dateStr && cleanRun.version === dbVersion()) return;
 
   decompositionInFlight = (async () => {
+    const startVersion = dbVersion();
+
     reconcileQuantityPlans(dateStr);
+    const afterReconcile = dbVersion();
     advanceCoveredRepeats(dateStr);
-    reconcileQuantityPlans(dateStr);
+    // Only reconcile a second time if something actually changed in between.
+    if (afterReconcile !== startVersion || dbVersion() !== afterReconcile) reconcileQuantityPlans(dateStr);
     reconcileOccurrencePlans(dateStr);
+
     const planningTasks = db.select().from(tasks).all();
     const managed = (t: TaskRow) => t.planSummary || isQuantityGoal(planRoot(t, planningTasks)) || isOccurrenceGoal(planRoot(t, planningTasks));
     const dayDate = parseISO(dateStr);
@@ -1174,6 +1258,10 @@ export async function ensureDailyDecompositionForDate(dateStr: string): Promise<
     }
 
     await inheritGeneratedMetadata();
+
+    // Remember this run only if it wrote nothing at all.
+    const endVersion = dbVersion();
+    cleanRun = endVersion === startVersion ? { date: dateStr, version: endVersion } : null;
   })();
 
   try {
@@ -1182,7 +1270,6 @@ export async function ensureDailyDecompositionForDate(dateStr: string): Promise<
     decompositionInFlight = null;
   }
 }
-
 export async function setAbsoluteProgress(taskId: number, targetValue: number): Promise<void> { changeProgress(taskId, targetValue); }
 
 export async function deleteTaskCascade(id: number): Promise<void> { deleteTaskTree(id); }
@@ -1644,17 +1731,101 @@ export async function inheritGeneratedMetadata() {
   db.transaction(tx => {
     const all = tx.select().from(tasks).all();
     const map = new Map(all.map(t => [t.id, t]));
+
+    const tagsByTask = new Map<number, Set<number>>();
+    for (const r of tx.select().from(taskTags).all()) {
+      const s = tagsByTask.get(r.taskId) ?? new Set<number>();
+      s.add(r.tagId);
+      tagsByTask.set(r.taskId, s);
+    }
+
     for (const task of all) {
       if (task.sourceTaskId == null) continue;
       const source = map.get(task.sourceTaskId);
       if (!source) continue;
-      tx.update(tasks).set({ pursuitId: source.pursuitId, priority: source.priority }).where(eq(tasks.id, task.id)).run();
-      for (const tag of tx.select().from(taskTags).where(eq(taskTags.taskId, source.id)).all()) {
-        tx.insert(taskTags).values({ taskId: task.id, tagId: tag.tagId }).onConflictDoNothing().run();
+
+      // Only write rows that actually differ.
+      if (task.pursuitId !== source.pursuitId || task.priority !== source.priority) {
+        tx.update(tasks)
+          .set({ pursuitId: source.pursuitId, priority: source.priority })
+          .where(eq(tasks.id, task.id))
+          .run();
+      }
+
+      const have = tagsByTask.get(task.id) ?? new Set<number>();
+      for (const tagId of tagsByTask.get(source.id) ?? []) {
+        if (!have.has(tagId)) {
+          tx.insert(taskTags).values({ taskId: task.id, tagId }).onConflictDoNothing().run();
+        }
       }
     }
   });
 }
+
+// ---- batched helpers used by horizon.tsx ----
+
+function childIndex() {
+  const index = new Map<number, TaskRow[]>();
+  for (const t of db.select().from(tasks).all()) {
+    if (t.sourceTaskId == null) continue;
+    const list = index.get(t.sourceTaskId);
+    if (list) list.push(t);
+    else index.set(t.sourceTaskId, [t]);
+  }
+  return index;
+}
+
+function descendantsOf(rootId: number, index: Map<number, TaskRow[]>): TaskRow[] {
+  const out: TaskRow[] = [];
+  const seen = new Set<number>([rootId]);
+  const stack = [rootId];
+  while (stack.length) {
+    for (const child of index.get(stack.pop()!) ?? []) {
+      if (seen.has(child.id)) continue;
+      seen.add(child.id);
+      out.push(child);
+      stack.push(child.id);
+    }
+  }
+  return out;
+}
+
+export async function getDescendantsForGoals(ids: number[]): Promise<Map<number, TaskRow[]>> {
+  const index = childIndex();
+  return new Map(ids.map((id) => [id, descendantsOf(id, index)]));
+}
+
+export async function getCompletedOccurrenceCounts(goals: TaskRow[]): Promise<Record<number, number>> {
+  if (goals.length === 0) return {};
+  const index = childIndex();
+  const result: Record<number, number> = {};
+  for (const g of goals) {
+    result[g.id] = g.planSummary
+      ? g.subtasksCompleted ?? 0
+      : descendantsOf(g.id, index).filter((d) => d.scope === 'daily' && d.isCompleted).length;
+  }
+  return result;
+}
+
+export async function getProgressLogsForTasks(ids: number[]) {
+  const out = new Map<number, (typeof progressLogs.$inferSelect)[]>();
+  // Chunked to stay under SQLite's bound-variable limit.
+  for (let i = 0; i < ids.length; i += 500) {
+    const rows = await db
+      .select()
+      .from(progressLogs)
+      .where(inArray(progressLogs.taskId, ids.slice(i, i + 500)))
+      .orderBy(desc(progressLogs.loggedAt));
+    for (const r of rows) {
+      if (r.taskId == null) continue;
+      const list = out.get(r.taskId);
+      if (list) list.push(r);
+      else out.set(r.taskId, [r]);
+    }
+  }
+  return out;
+}
+
 export async function setTaskTags(taskId: number, tagIds: number[]) {
   db.transaction(tx => {
     tx.delete(taskTags).where(eq(taskTags.taskId, taskId)).run();

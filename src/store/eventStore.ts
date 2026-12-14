@@ -1,13 +1,13 @@
-import { reportError } from '../utils/errors';
 import { create } from 'zustand';
 import {
-    deleteEvent,
-    getEventsByDate,
-    insertEvent,
-    updateEvent,
+  deleteEvent,
+  getEventsByDate,
+  insertEvent,
+  updateEvent,
 } from '../db/queries';
 import { events as eventsTable } from '../db/schema';
 import { getAppToday } from '../utils/date';
+import { reportError } from '../utils/errors';
 
 export type EventRow = typeof eventsTable.$inferSelect;
 
@@ -52,8 +52,7 @@ export const useEventStore = create<EventState>((set, get) => ({
 
   loadEvents: async (date?: string) => {
     const targetDate = date ?? getAppToday();
-        set({ selectedDate: targetDate });
-    set({ isLoading: true });
+        set({ selectedDate: targetDate, isLoading: true });
     try {
       const data = await getEventsByDate(targetDate);
       set({ events: data });

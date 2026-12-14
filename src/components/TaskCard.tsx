@@ -1,16 +1,9 @@
-import { TaskSwipeActions } from './TaskSwipeActions';
-import Swipeable from 'react-native-gesture-handler/ReanimatedSwipeable';
-import { postponeTask, skipTask } from '../db/lifecycle';
-import { requestProgressChange } from '../services/progress';
-import { reportError } from '../utils/errors';
-import { useAppDay } from '../hooks/use-app-day';
 import type { PaceResult } from '@/engine/pace';
 import { getEffectivePriority } from '@/engine/priority';
 import { taskHasProgress } from '@/engine/taskShape';
 import { useTagStore } from '@/store/tagStore';
 import { useColors } from '@/store/themeStore';
 import type { Palette } from '@/theme/colors';
-import { getAppToday } from '@/utils/date';
 import { Ionicons } from '@expo/vector-icons';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -23,19 +16,24 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
+import Swipeable from 'react-native-gesture-handler/ReanimatedSwipeable';
+import { postponeTask, skipTask } from '../db/lifecycle';
 import {
   getSubtasksByParentOrdered,
   getTagsForTask,
   revertToPreviousProgress,
-  setAbsoluteProgress,
-  updateTask,
+  setAbsoluteProgress
 } from '../db/queries';
+import { useAppDay } from '../hooks/use-app-day';
+import { requestProgressChange } from '../services/progress';
 import { Task, useTaskStore } from '../store/taskStore';
 import { useStore } from '../store/useStore';
+import { reportError } from '../utils/errors';
 import { PaceIndicator } from './PaceIndicator';
 import { ProcrastinationBadge } from './ProcrastinationBadge';
 import { ProgressionSlider } from './ProgressionSlider';
 import { SelectionIndicator } from './SelectionIndicator';
+import { TaskSwipeActions } from './TaskSwipeActions';
 
 interface TaskCardProps {
   task: Task;

@@ -13,6 +13,7 @@
     "drizzle-orm": "^0.45.2",
     "expo": "~57.0.2",
     "expo-background-fetch": "~57.0.2",
+    "expo-build-properties": "~57.0.24",
     "expo-constants": "~57.0.3",
     "expo-device": "~57.0.0",
     "expo-document-picker": "~57.0.0",

@@ -29,7 +29,7 @@ import { useColors } from '@/store/themeStore';
 import { useStore } from '@/store/useStore';
 import { runRolloverNow } from '@/tasks/rolloverTask';
 import { Palette } from '@/theme/colors';
-import { getAppToday, getLocalDateString, isEligibleToFinalizeDay } from '@/utils/date';
+import { getAppToday, getLocalDateString } from '@/utils/date';
 import { Ionicons } from '@expo/vector-icons';
 import BottomSheet from '@gorhom/bottom-sheet';
 import { FlashList, FlashListRef } from '@shopify/flash-list';
@@ -176,12 +176,33 @@ export default function AppDashboard() {
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
 
-  const { tasks, isLoading, loadTasks, toggleTask, removeTask } = useTaskStore();
-  const { evolvingPriorityEnabled, autoArchiveEnabled, setManualDayOverrideDate } = useStore();
-  const { habits, loadHabits, logHabit, removeHabit } = useHabitStore();
-  const { events, loadEvents, removeEvent } = useEventStore();
-  const { logsByDate, loadActivitiesForDate, removeActivityEntry } = useActivityStore();
-  const { tags: allTags, loadTags, loadMostUsedTags, tagVersion } = useTagStore();
+  const tasks = useTaskStore(s => s.tasks);
+  const isLoading = useTaskStore(s => s.isLoading);
+  const loadTasks = useTaskStore(s => s.loadTasks);
+  const toggleTask = useTaskStore(s => s.toggleTask);
+  const removeTask = useTaskStore(s => s.removeTask);
+
+  const evolvingPriorityEnabled = useStore(s => s.evolvingPriorityEnabled);
+  const autoArchiveEnabled = useStore(s => s.autoArchiveEnabled);
+  const setManualDayOverrideDate = useStore(s => s.setManualDayOverrideDate);
+
+  const habits = useHabitStore(s => s.habits);
+  const loadHabits = useHabitStore(s => s.loadHabits);
+  const logHabit = useHabitStore(s => s.logHabit);
+  const removeHabit = useHabitStore(s => s.removeHabit);
+
+  const events = useEventStore(s => s.events);
+  const loadEvents = useEventStore(s => s.loadEvents);
+  const removeEvent = useEventStore(s => s.removeEvent);
+
+  const logsByDate = useActivityStore(s => s.logsByDate);
+  const loadActivitiesForDate = useActivityStore(s => s.loadActivitiesForDate);
+  const removeActivityEntry = useActivityStore(s => s.removeActivityEntry);
+
+  const allTags = useTagStore(s => s.tags);
+  const loadTags = useTagStore(s => s.loadTags);
+  const loadMostUsedTags = useTagStore(s => s.loadMostUsedTags);
+  const tagVersion = useTagStore(s => s.tagVersion);
 
   const todayStr = useAppDay();
   const canFinalize = useCanFinalizeDay();

@@ -1,14 +1,13 @@
+import { Welcome } from '../components/Welcome';
+import { prepareDatabase } from '../db/initialize';
+import { useAppDay } from '../hooks/use-app-day';
 import { scheduleMorningReminder } from '../services/notifications';
 import { useStore } from '../store/useStore';
-import { Welcome } from '../components/Welcome';
-import { useAppDay } from '../hooks/use-app-day';
-import { prepareDatabase } from '../db/initialize';
 import { reportError } from '../utils/errors';
 // src/app/_layout.tsx
 import { useColors, useThemeStore } from '@/store/themeStore';
 import { Palette } from '@/theme/colors';
 import { Ionicons } from '@expo/vector-icons';
-import { useMigrations } from 'drizzle-orm/expo-sqlite/migrator';
 import * as Notifications from 'expo-notifications';
 import { Tabs } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
@@ -16,14 +15,11 @@ import { useEffect, useMemo, useState } from 'react';
 import { ActivityIndicator, AppState, StyleSheet, Text, View } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
-import migrations from '../../drizzle/migrations';
-import { registerRolloverTask, runRolloverNow, checkCriticalPace } from '../../src/tasks/rolloverTask';
-import { db } from '../db/client';
+import { checkCriticalPace, registerRolloverTask, runRolloverNow } from '../../src/tasks/rolloverTask';
 import { useActivityStore } from '../store/activityStore';
 import { useEventStore } from '../store/eventStore';
 import { useHabitStore } from '../store/habitStore';
 import { useTaskStore } from '../store/taskStore';
-import { getLocalDateString } from '../utils/date';
 
 Notifications.setNotificationHandler({
   handleNotification: async () => ({
@@ -48,10 +44,10 @@ function MainTabs() {
   useEffect(() => { prepareDatabase().then(() => setReady(true)).catch(setError); }, []);
   const insets = useSafeAreaInsets();
 
-  const { loadTasks, setSelectedDate } = useTaskStore();
-  const { loadHabits } = useHabitStore();
-  const { loadEvents } = useEventStore();
-  const { loadActivitiesForDate } = useActivityStore();
+  const loadTasks = useTaskStore(s => s.loadTasks);
+  const loadHabits = useHabitStore(s => s.loadHabits);
+  const loadEvents = useEventStore(s => s.loadEvents);
+  const loadActivitiesForDate = useActivityStore(s => s.loadActivitiesForDate);
 
   useEffect(() => {
     if (!ready) return;

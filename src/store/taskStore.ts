@@ -21,10 +21,12 @@ let request = 0;
 export const useTaskStore = create<TaskState>((set, get) => {
   const complete = async (id: number, value?: boolean) => {
     try {
-      changeTaskCompletion(id, value);
+      await changeTaskCompletion(id, value);
       await ensureDailyDecompositionForDate(getAppToday());
-      await get().loadTasks();
-    } catch (error) { reportError(error); }
+      await get().loadTasks(get().selectedDate);
+    } catch (error) {
+      reportError(error);
+    }
   };
   return {
     tasks: [], isLoading: false, selectedDate: getAppToday(),
@@ -39,6 +41,13 @@ export const useTaskStore = create<TaskState>((set, get) => {
     addTask: async task => { const inserted = await insertTask(task); await get().loadTasks(); return inserted; },
     updateTask: async (id, data) => { await updateTask(id, data); await get().loadTasks(); },
     toggleTask: id => complete(id), completeTask: id => complete(id, true), uncompleteTask: id => complete(id, false),
-    removeTask: async id => { deleteTaskTree(id); await get().loadTasks(); },
+    removeTask: async id => {
+        try {
+          await deleteTaskTree(id);
+          await get().loadTasks(get().selectedDate);
+        } catch (error) {
+          reportError(error);
+        }
+      },
   };
 });

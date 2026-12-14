@@ -1,10 +1,10 @@
 import { addDays, addMonths, differenceInCalendarDays, endOfMonth, endOfWeek, format, parseISO, startOfMonth, startOfWeek } from 'date-fns';
 import { eq } from 'drizzle-orm';
-import { db } from './client';
-import { tasks, taskTags } from './schema';
-import { planRoot, rangeEnd, readPlanData, type PlanTask as Task } from './planData';
-import { normalizeWeeks } from './quantityPlanning';
 import { getAppToday } from '../utils/date';
+import { db } from './client';
+import { differs, memoByVersion, planRoot, rangeEnd, readPlanData, type PlanTask as Task } from './planData';
+import { normalizeWeeks } from './quantityPlanning';
+import { tasks, taskTags } from './schema';
 export const isOccurrenceGoal = (t: Task) => t.scope !== 'daily' && t.parentId == null && (t.occurrenceTarget ?? 0) > 0;
 export function occurrenceSchedule(root: Task, today: string, all = db.select().from(tasks).all()) {
   const leaves = all.filter(t => t.scope === 'daily' && planRoot(t, all).id === root.id);
@@ -31,21 +31,30 @@ export function occurrenceSchedule(root: Task, today: string, all = db.select().
     return { date, target: root.totalProgress ? leaf?.totalProgress ?? amount : null };
   });
 }
-export function forecastOccurrenceGoals(from: string, to: string, today = getAppToday()) {
+
+// Read-only, so it can be cached until the database is next written to.
+const forecastOccurrence = memoByVersion((from: string, to: string, today: string) => {
   const all = db.select().from(tasks).all();
-  return all.filter(t => t.sourceTaskId == null && isOccurrenceGoal(t) && !t.isCompleted).flatMap(root => {
+  return all.filter(t => t.sourceTaskId == null && isOccurrenceGoal(t) && !t.isCompleted
+    // Skip goals that cannot produce a date inside [from, to].
+    && rangeEnd(t) >= from && to >= (t.scheduledDate > today ? t.scheduledDate : today)).flatMap(root => {
     const existing = new Set(all.filter(t => t.scope === 'daily' && planRoot(t, all).id === root.id).map(t => t.scheduledDate));
     return occurrenceSchedule(root, today, all).filter(d => d.date >= from && d.date <= to && !existing.has(d.date)).map(d => ({ goalId: root.id, goalTitle: root.title, type: root.type, priority: root.priority, date: d.date, totalProgress: d.target, progressUnit: root.progressUnit }));
   });
-}
+});
+export const forecastOccurrenceGoals = (from: string, to: string, today = getAppToday()) => forecastOccurrence(from, to, today);
+
 export function reconcileOccurrencePlans(today: string) {
   const roots = db.select().from(tasks).all().filter(t => t.sourceTaskId == null && isOccurrenceGoal(t));
   for (const root of roots) {
     if (today < root.scheduledDate || today > rangeEnd(root)) continue;
     db.transaction(tx => {
-      normalizeWeeks(tx, root);
-      const all = tx.select().from(tasks).all(); const schedule = occurrenceSchedule(root, today, all);
+      let all = tx.select().from(tasks).all();
+      if (normalizeWeeks(tx, root, all)) all = tx.select().from(tasks).all();
+      const schedule = occurrenceSchedule(root, today, all);
       const leaves = all.filter(t => t.scope === 'daily' && planRoot(t, all).id === root.id);
+      const leafByDate = new Map<string, Task>();
+      for (const leaf of leaves) if (!leafByDate.has(leaf.scheduledDate)) leafByDate.set(leaf.scheduledDate, leaf);
       const data = readPlanData(root, today, tx, all);
       const budget = (start: string, end: string) => {
         const completed = leaves.filter(t => t.isCompleted && t.scheduledDate >= start && t.scheduledDate <= end).length;
@@ -53,20 +62,27 @@ export function reconcileOccurrencePlans(today: string) {
         const done = Object.entries(data.byDate).filter(([d]) => d >= start && d <= end).reduce((n, [,v]) => n + v, 0);
         return { occurrenceTarget: completed + future.length, subtasksCompleted: completed, currentProgress: done, totalProgress: root.totalProgress ? done + future.reduce((n,d) => n + Math.max(0, (d.target ?? 0) - (data.byDate[d.date] ?? 0)),0) : null, isCompleted: future.length === 0 && completed > 0 };
       };
-      const ensureWeek = (date: string) => {
+      const weekCache = new Map<string, Task>();
+      const ensureWeek = (date: string): Task => {
         if (root.scope === 'weekly') return root;
         const start = format(startOfWeek(parseISO(date), {weekStartsOn:1}), 'yyyy-MM-dd'); const end = format(endOfWeek(parseISO(date), {weekStartsOn:1}), 'yyyy-MM-dd');
+        const cached = weekCache.get(start); if (cached) return cached;
         const existing = all.find(t => t.sourceTaskId === root.id && t.scope === 'weekly' && t.scheduledDate === start);
         const values = budget(start,end);
-        if (existing) return tx.update(tasks).set(values).where(eq(tasks.id,existing.id)).returning().get();
-        const week = tx.insert(tasks).values({...values,title:`${root.title} (Weekly)`,type:root.type,priority:root.priority,pursuitId:root.pursuitId,scope:'weekly',scheduledDate:start,deadline:end < rangeEnd(root) ? end : rangeEnd(root),sourceTaskId:root.id,rolloverEnabled:false,progressUnit:root.progressUnit}).returning().get();all.push(week);return week;
+        let week: Task;
+        if (existing) week = differs(existing, values) ? tx.update(tasks).set(values).where(eq(tasks.id,existing.id)).returning().get() : existing;
+        else { week = tx.insert(tasks).values({...values,title:`${root.title} (Weekly)`,type:root.type,priority:root.priority,pursuitId:root.pursuitId,scope:'weekly',scheduledDate:start,deadline:end < rangeEnd(root) ? end : rangeEnd(root),sourceTaskId:root.id,rolloverEnabled:false,progressUnit:root.progressUnit}).returning().get(); all.push(week); }
+        weekCache.set(start, week);
+        return week;
       };
       for (const day of schedule) {
-        const existing = leaves.find(t => t.scheduledDate === day.date);
+        const existing = leafByDate.get(day.date);
         if (!existing && day.date !== today) continue;
         const week = ensureWeek(day.date);
-        if (existing) tx.update(tasks).set({sourceTaskId:week.id,totalProgress:day.target}).where(eq(tasks.id,existing.id)).run();
-        else {
+        if (existing) {
+          const values = { sourceTaskId: week.id, totalProgress: day.target };
+          if (differs(existing, values)) tx.update(tasks).set(values).where(eq(tasks.id,existing.id)).run();
+        } else {
           const leaf=tx.insert(tasks).values({title:root.title,type:root.type,priority:root.priority,pursuitId:root.pursuitId,scope:'daily',scheduledDate:day.date,deadline:day.date,sourceTaskId:week.id,totalProgress:day.target,progressUnit:root.progressUnit,rolloverEnabled:false,isSequential:root.isSequential,subtasksTotal:root.subtasksTotal,seriesId:`occurrence:${root.id}`,occurrenceDate:day.date}).returning().get();
           for(const tag of tx.select().from(taskTags).where(eq(taskTags.taskId,root.id)).all())tx.insert(taskTags).values({taskId:leaf.id,tagId:tag.tagId}).onConflictDoNothing().run();
           // Independent hybrid runs receive their own milestone template.
@@ -77,7 +93,7 @@ export function reconcileOccurrencePlans(today: string) {
       if(root.scope==='yearly'||root.scope==='custom') for(let date=startOfMonth(parseISO(root.scheduledDate));format(date,'yyyy-MM-dd')<=rangeEnd(root);date=addMonths(date,1)) {
         const start=format(date,'yyyy-MM-dd');const end=format(endOfMonth(date),'yyyy-MM-dd'); const values={...budget(start,end),planSummary:true};
         const existing=all.find(t=>t.sourceTaskId===root.id&&t.scope==='monthly'&&t.scheduledDate===start);
-        if(existing)tx.update(tasks).set(values).where(eq(tasks.id,existing.id)).run();
+        if(existing){ if(differs(existing,values)) tx.update(tasks).set(values).where(eq(tasks.id,existing.id)).run(); }
         else tx.insert(tasks).values({...values,title:`${root.title} (Monthly summary)`,type:root.type,priority:root.priority,pursuitId:root.pursuitId,scope:'monthly',scheduledDate:start,deadline:end<rangeEnd(root)?end:rangeEnd(root),sourceTaskId:root.id,progressUnit:root.progressUnit,rolloverEnabled:false}).run();
       }
     });

@@ -1,14 +1,14 @@
-import { reportError } from '../utils/errors';
 import { create } from 'zustand';
 import {
-  deleteHabit,
-  getHabitsByDate,
-  HabitWithStatus,
-  insertHabit,
-  logHabitCompletion,
-  updateHabit,
+    deleteHabit,
+    getHabitsByDate,
+    HabitWithStatus,
+    insertHabit,
+    logHabitCompletion,
+    updateHabit,
 } from '../db/queries';
 import { getAppToday } from '../utils/date';
+import { reportError } from '../utils/errors';
 
 export type { HabitWithStatus };
 
@@ -61,8 +61,7 @@ export const useHabitStore = create<HabitState>((set, get) => ({
 
     loadHabits: async (date?: string) => {
         const targetDate = date ?? getAppToday();
-        set({ selectedDate: targetDate });
-        set({ isLoading: true });
+        set({ selectedDate: targetDate, isLoading: true });
         try {
             const data = await getHabitsByDate(targetDate);
             set({ habits: data });

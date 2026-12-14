@@ -1,8 +1,3 @@
-import { forecastOccurrenceGoals } from '../db/occurrencePlanning';
-import { forecastQuantityGoals } from '../db/quantityPlanning';
-import { materializeProjection } from '../db/lifecycle';
-import { reportError } from '../utils/errors';
-import { useAppDay } from '../hooks/use-app-day';
 import { ActivityCard } from '@/components/ActivityCard';
 import { GhostTaskCard } from '@/components/GhostTaskCard';
 import { GoalCard } from '@/components/GoalCard';
@@ -17,25 +12,21 @@ import {
   EventRow,
   getActivityLogsForDateRange,
   getAllCustomGoals,
-  getAllDescendantTasks,
   getAllTagAssociations,
-  getCompletedOccurrenceCount,
-  getEffectiveProgress,
+  getCompletedOccurrenceCounts,
+  getDescendantsForGoals,
   getEventsForDateRange,
   getHabitsByDate,
   getMonthlyTasks,
-  getProgressLogsByTask,
-  getSubtaskCounts,
+  getProgressLogsForTasks,
   getSubtaskCountsForTaskIds,
   getTasksForDateRange,
   getWeeklyTasks,
   getYearlyTasks,
   HabitWithStatus,
-  insertTask,
   logHabitCompletion,
-  previewOccurrenceSchedule,
   ProjectedOccurrence,
-  TaskRow,
+  TaskRow
 } from '@/db/queries';
 import { generatePeriodSeed } from '@/engine/notesSeed';
 import { calculatePace, PaceResult } from '@/engine/pace';
@@ -46,7 +37,6 @@ import { useTagStore } from '@/store/tagStore';
 import { useTaskStore } from '@/store/taskStore';
 import { useColors } from '@/store/themeStore';
 import { Palette } from '@/theme/colors';
-import { getAppToday } from '@/utils/date';
 import { isPeriodEligibleForReflection } from '@/utils/reflections';
 import { Ionicons } from '@expo/vector-icons';
 import BottomSheet from '@gorhom/bottom-sheet';
@@ -62,7 +52,6 @@ import {
   endOfYear,
   format,
   getISOWeek,
-  isSameDay,
   isSameMonth,
   parseISO,
   startOfMonth,
@@ -73,7 +62,7 @@ import {
   subYears,
 } from 'date-fns';
 import { useFocusEffect } from 'expo-router';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   Pressable,
@@ -86,9 +75,42 @@ import {
 } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { getAggregateProgressMap, materializeProjection } from '../db/lifecycle';
+import { forecastOccurrenceGoals } from '../db/occurrencePlanning';
+import { forecastQuantityGoals } from '../db/quantityPlanning';
+import { useAppDay } from '../hooks/use-app-day';
+import { reportError } from '../utils/errors';
 
 type ZoomLevel = 'week' | 'month' | 'year';
+type SubtaskCounts = Record<number, { completed: number; total: number }>;
 const WEEKDAYS = ['M', 'T', 'W', 'T', 'F', 'S', 'S'];
+
+// ---------------------------------------------------------------------------
+// Batched stat helpers (module level so they are not re-created per render)
+// ---------------------------------------------------------------------------
+
+async function computeGoalStats(goals: TaskRow[]) {
+  const progress = getAggregateProgressMap(goals.filter(taskHasProgress).map((t) => t.id));
+  const hybridIds = goals.filter((t) => t.type === 'Hybrid').map((t) => t.id);
+  const [counts, occurrences] = await Promise.all([
+    getSubtaskCountsForTaskIds(hybridIds),
+    getCompletedOccurrenceCounts(goals.filter((t) => t.occurrenceTarget != null && t.occurrenceTarget > 0)),
+  ]);
+  const subtasks: SubtaskCounts = {};
+  for (const id of hybridIds) subtasks[id] = counts[id] ?? { completed: 0, total: 0 };
+  return { progress, subtasks, occurrences };
+}
+
+async function computeDailyStats(daily: TaskRow[]) {
+  const progress = getAggregateProgressMap(daily.map((t) => t.id));
+  const logsByTask = await getProgressLogsForTasks(daily.map((t) => t.id));
+  const pace: Record<number, PaceResult> = {};
+  for (const t of daily) {
+    const logs = logsByTask.get(t.id) ?? [];
+    if (shouldShowPaceStatus(t, logs)) pace[t.id] = calculatePace({ ...t, currentProgress: progress[t.id] ?? 0 }, logs);
+  }
+  return { progress, pace };
+}
 
 export default function HorizonScreen() {
   const colors = useColors();
@@ -106,6 +128,7 @@ export default function HorizonScreen() {
   const [anchorDate, setAnchorDate] = useState(new Date());
 
   const [searchQuery, setSearchQuery] = useState('');
+  const deferredQuery = useDeferredValue(searchQuery);
   const [selectedFilterTagIds, setSelectedFilterTagIds] = useState<number[]>([]);
   const [strictTagFilter, setStrictTagFilter] = useState(false);
   const [tagAssociations, setTagAssociations] = useState<{
@@ -122,15 +145,14 @@ export default function HorizonScreen() {
   const [dayHabits, setDayHabits] = useState<HabitWithStatus[]>([]);
 
   const [goalProgress, setGoalProgress] = useState<Record<number, number>>({});
-  const [goalSubtasks, setGoalSubtasks] = useState<Record<number, { completed: number; total: number }>>({});
+  const [goalSubtasks, setGoalSubtasks] = useState<SubtaskCounts>({});
   const [goalOccurrences, setGoalOccurrences] = useState<Record<number, number>>({});
   const [yearlyBreakdownMap, setYearlyBreakdownMap] = useState<Record<string, { total: number; completed: number }>>({});
-  const [projectedOccurrences, setProjectedOccurrences] = useState<ProjectedOccurrence[]>([]);
 
   const [selectedDayStr, setSelectedDayStr] = useState<string>(todayStr);
   const [progressMap, setProgressMap] = useState<Record<number, number>>({});
   const [paceMap, setPaceMap] = useState<Record<number, PaceResult>>({});
-  const [subtaskMap, setSubtaskMap] = useState<Record<number, { completed: number; total: number }>>({});
+  const [subtaskMap, setSubtaskMap] = useState<SubtaskCounts>({});
   const [expandedTaskIds, setExpandedTaskIds] = useState<Record<number, boolean>>({});
   const [loggingTask, setLoggingTask] = useState<TaskRow | null>(null);
 
@@ -140,7 +162,7 @@ export default function HorizonScreen() {
 
   const [customGoals, setCustomGoals] = useState<TaskRow[]>([]);
   const [customGoalProgress, setCustomGoalProgress] = useState<Record<number, number>>({});
-  const [customGoalSubtasks, setCustomGoalSubtasks] = useState<Record<number, { completed: number; total: number }>>({});
+  const [customGoalSubtasks, setCustomGoalSubtasks] = useState<SubtaskCounts>({});
   const [customGoalOccurrences, setCustomGoalOccurrences] = useState<Record<number, number>>({});
   const [editingCustomGoal, setEditingCustomGoal] = useState<TaskRow | null>(null);
   const customModalRef = useRef<BottomSheet>(null);
@@ -190,16 +212,34 @@ export default function HorizonScreen() {
     return format(anchorDate, 'yyyy');
   }, [zoomLevel, anchorDate, bounds]);
 
+  // -------------------------------------------------------------------------
+  // Data loading
+  // -------------------------------------------------------------------------
+
   const refreshTagMap = useCallback(async () => {
     const map = await getAllTagAssociations();
     setTagAssociations(map);
   }, []);
 
-  const loadData = useCallback(async () => {
-    await ensureDailyDecompositionForDate(todayStr);
+  const rangeReq = useRef(0);
+  const decomposedKey = useRef<string | null>(null);
+  const hasFocused = useRef(false);
+  const [focusTick, setFocusTick] = useState(0);
 
+  // Tags: load once, then refresh the association map when tags change.
+  useEffect(() => {
+    loadTags();
+    loadMostUsedTags();
+  }, [loadTags, loadMostUsedTags]);
 
-    const [rangeTasks, scopedGoals, rangeActivities, rangeEvents, currentDayHabits] = await Promise.all([
+  useEffect(() => {
+    refreshTagMap().catch(reportError);
+  }, [tagVersion, refreshTagMap]);
+
+  // Visible range: render primary data first, fill in stats after.
+  const loadRange = useCallback(async () => {
+    const req = ++rangeReq.current;
+    const [rangeTasks, scopedGoals, rangeActivities, rangeEvents] = await Promise.all([
       getTasksForDateRange(startStr, endStr),
       zoomLevel === 'week'
         ? getWeeklyTasks(startStr, endStr)
@@ -208,100 +248,139 @@ export default function HorizonScreen() {
         : getYearlyTasks(startStr, endStr),
       getActivityLogsForDateRange(startStr, endStr),
       getEventsForDateRange(startStr, endStr),
-      getHabitsByDate(selectedDayStr),
-      loadTags(),
-      loadMostUsedTags(),
-      refreshTagMap(),
     ]);
+    if (req !== rangeReq.current) return;
 
     setPeriodRangeTasks(rangeTasks);
     setPeriodGoals(scopedGoals);
     setPeriodActivities(rangeActivities);
     setPeriodEvents(rangeEvents);
-    setDayHabits(currentDayHabits);
 
-    const progressionGoals = scopedGoals.filter(taskHasProgress);
-    const hybridGoals = scopedGoals.filter((t) => t.type === 'Hybrid');
-    const countGoals = scopedGoals.filter((t) => t.occurrenceTarget != null && t.occurrenceTarget > 0);
-
-    const [progressEntries, subtaskEntries, countEntries] = await Promise.all([
-      Promise.all(progressionGoals.map(async (t) => [t.id, await getEffectiveProgress(t.id)] as const)),
-      Promise.all(hybridGoals.map(async (t) => [t.id, await getSubtaskCounts(t.id)] as const)),
-      Promise.all(countGoals.map(async (t) => [t.id, await getCompletedOccurrenceCount(t.id)] as const)),
+    const [goalStats, dailyStats, counts] = await Promise.all([
+      computeGoalStats(scopedGoals),
+      computeDailyStats(rangeTasks.filter(taskHasProgress)),
+      rangeTasks.length > 0
+        ? getSubtaskCountsForTaskIds(rangeTasks.map((t) => t.id))
+        : Promise.resolve({} as SubtaskCounts),
     ]);
-    setGoalProgress(Object.fromEntries(progressEntries));
-    setGoalSubtasks(Object.fromEntries(subtaskEntries));
-    setGoalOccurrences(Object.fromEntries(countEntries));
+    if (req !== rangeReq.current) return;
 
-    const progDaily = rangeTasks.filter(taskHasProgress);
+    setGoalProgress(goalStats.progress);
+    setGoalSubtasks(goalStats.subtasks);
+    setGoalOccurrences(goalStats.occurrences);
+    setProgressMap(dailyStats.progress);
+    setPaceMap(dailyStats.pace);
+    setSubtaskMap(counts);
+  }, [zoomLevel, startStr, endStr]);
 
-    if (progDaily.length > 0) {
-      Promise.all(
-        progDaily.map(async (t) => {
-          const current = await getEffectiveProgress(t.id);
-          const logs = await getProgressLogsByTask(t.id);
+  const loadHabits = useCallback(async () => {
+    setDayHabits(await getHabitsByDate(selectedDayStr));
+  }, [selectedDayStr]);
 
-          if (!shouldShowPaceStatus(t, logs)) {
-            return [t.id, current, undefined] as const;
-          }
+  const loadCustomGoals = useCallback(async () => {
+    const list = await getAllCustomGoals();
+    setCustomGoals(list);
+    const s = await computeGoalStats(list);
+    setCustomGoalProgress(s.progress);
+    setCustomGoalSubtasks(s.subtasks);
+    setCustomGoalOccurrences(s.occurrences);
+  }, []);
 
-          const pace = calculatePace({ ...t, currentProgress: current }, logs);
-          return [t.id, current, pace] as const;
-        })
-      ).then((res) => {
-        setProgressMap(Object.fromEntries(res.map(([id, c]) => [id, c])));
-        setPaceMap(
-          Object.fromEntries(
-            res
-              .filter(([, , p]) => p !== undefined)
-              .map(([id, , p]) => [id, p!])
-          )
-        );
-      });
-    }
+  // After mutations: always re-decompose, then reload.
+  const loadData = useCallback(async () => {
+    await ensureDailyDecompositionForDate(todayStr);
+    await Promise.all([loadRange(), loadHabits()]);
+  }, [todayStr, loadRange, loadHabits]);
 
-    if (rangeTasks.length > 0) {
-      const countsMap = await getSubtaskCountsForTaskIds(rangeTasks.map((t) => t.id));
-      setSubtaskMap(countsMap);
-    } else {
-      setSubtaskMap({});
-    }
-  }, [zoomLevel, startStr, endStr, todayStr, selectedDayStr, loadTags, loadMostUsedTags, refreshTagMap]);
+  // Navigation / zoom / focus: show data immediately, decompose once per day+focus.
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      await loadRange();
+      const key = `${todayStr}:${focusTick}`;
+      if (cancelled || decomposedKey.current === key) return;
+      await ensureDailyDecompositionForDate(todayStr);
+      decomposedKey.current = key;
+      if (!cancelled) await loadRange();
+    })().catch(reportError);
+    return () => {
+      cancelled = true;
+    };
+  }, [loadRange, todayStr, focusTick]);
+
+  useEffect(() => {
+    loadHabits().catch(reportError);
+  }, [loadHabits, focusTick]);
+
+  useEffect(() => {
+    loadCustomGoals().catch(reportError);
+  }, [loadCustomGoals, focusTick]);
 
   useFocusEffect(
     useCallback(() => {
-      loadData().catch(reportError);
-    }, [loadData])
+      if (hasFocused.current) setFocusTick((t) => t + 1);
+      hasFocused.current = true;
+    }, [])
   );
 
-  useEffect(() => {
-    refreshTagMap();
-  }, [tagVersion, refreshTagMap]);
+  // -------------------------------------------------------------------------
+  // Filtering
+  // -------------------------------------------------------------------------
 
   const filterItems = useCallback(
     <T extends { id: number; title?: string | null }>(
       items: T[],
       type: 'tasks' | 'habits' | 'events' | 'activities'
     ): T[] => {
-      const q = searchQuery.trim().toLowerCase();
+      const q = deferredQuery.trim().toLowerCase();
       return items.filter((item) => {
         const itemTitle = item.title ?? '';
         const matchesText = !q || itemTitle.toLowerCase().includes(q);
         const itemTags = tagAssociations[type][item.id] ?? [];
         const matchesTags =
-          selectedFilterTagIds.length === 0 || (strictTagFilter ? selectedFilterTagIds.every((id) => itemTags.includes(id)) : selectedFilterTagIds.some((id) => itemTags.includes(id)));
+          selectedFilterTagIds.length === 0 ||
+          (strictTagFilter
+            ? selectedFilterTagIds.every((id) => itemTags.includes(id))
+            : selectedFilterTagIds.some((id) => itemTags.includes(id)));
         return matchesText && matchesTags;
       });
     },
-    [searchQuery, selectedFilterTagIds, tagAssociations, strictTagFilter]
+    [deferredQuery, selectedFilterTagIds, tagAssociations, strictTagFilter]
   );
 
-  const isFilterActive = Boolean(searchQuery.trim()) || selectedFilterTagIds.length > 0;
+  const matchesActivityFilter = useCallback(
+    (a: ActivityLogWithDetails) => {
+      const q = deferredQuery.trim().toLowerCase();
+      const matchesSearch =
+        !q || a.activityTitle.toLowerCase().includes(q) || (a.note ?? '').toLowerCase().includes(q);
+      const matchesTags =
+        selectedFilterTagIds.length === 0 ||
+        (strictTagFilter
+          ? selectedFilterTagIds.every((id) => a.tagIds.includes(id))
+          : selectedFilterTagIds.some((id) => a.tagIds.includes(id)));
+      return matchesSearch && matchesTags;
+    },
+    [deferredQuery, selectedFilterTagIds, strictTagFilter]
+  );
+
+  const isFilterActive = Boolean(deferredQuery.trim()) || selectedFilterTagIds.length > 0;
 
   const filteredGoals = useMemo(() => filterItems(periodGoals, 'tasks'), [filterItems, periodGoals]);
   const filteredRangeTasks = useMemo(() => filterItems(periodRangeTasks, 'tasks'), [filterItems, periodRangeTasks]);
   const filteredEvents = useMemo(() => filterItems(periodEvents, 'events'), [filterItems, periodEvents]);
   const filteredHabits = useMemo(() => filterItems(dayHabits, 'habits'), [filterItems, dayHabits]);
+
+  // Forecasts: derived from the loaded range, not from search text.
+  const projectedOccurrences = useMemo<ProjectedOccurrence[]>(
+    () => [
+      ...forecastOccurrenceGoals(startStr, endStr, todayStr),
+      ...forecastQuantityGoals(startStr, endStr, todayStr),
+    ],
+    // periodGoals / periodRangeTasks change whenever the underlying data reloads.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [periodGoals, periodRangeTasks, startStr, endStr, todayStr]
+  );
+  const projectedDates = useMemo(() => new Set(projectedOccurrences.map((g) => g.date)), [projectedOccurrences]);
 
   const handleScheduleGhostNow = (ghost: ProjectedOccurrence) => {
     Alert.alert(
@@ -314,23 +393,15 @@ export default function HorizonScreen() {
           onPress: async () => {
             try {
               materializeProjection(ghost.goalId, ghost.date, ghost.totalProgress);
-            await loadData();
-            } catch (error) { reportError(error); }
+              await loadData();
+            } catch (error) {
+              reportError(error);
+            }
           },
         },
       ]
     );
   };
-
-  useEffect(() => {
-    let active = true;
-    (async () => {
-      if (active) setProjectedOccurrences([...forecastOccurrenceGoals(startStr, endStr, todayStr), ...forecastQuantityGoals(startStr, endStr, todayStr)]);
-    })();
-    return () => {
-      active = false;
-    };
-  }, [filteredGoals, startStr, endStr, todayStr, bounds.start]);
 
   const densityMap = useMemo(() => {
     const map: Record<string, { total: number; completed: number }> = {};
@@ -342,27 +413,38 @@ export default function HorizonScreen() {
     return map;
   }, [filteredRangeTasks]);
 
+  // Year view: one in-memory pass instead of recursive queries per goal.
   useEffect(() => {
-    let active = true;
     if (zoomLevel !== 'year') return;
+    let active = true;
     (async () => {
+      const byGoal = await getDescendantsForGoals(filteredGoals.map((g) => g.id));
       const map: Record<string, { total: number; completed: number }> = {};
-      for (const goal of filteredGoals) {
-        const descendants = await getAllDescendantTasks(goal.id);
-        const leaves = descendants.filter((d) => d.scope === 'daily');
-        for (const d of leaves) {
+      for (const descendants of byGoal.values()) {
+        for (const d of descendants) {
+          if (d.scope !== 'daily') continue;
           const key = d.scheduledDate.slice(0, 7);
-          if (!map[key]) map[key] = { total: 0, completed: 0 };
-          map[key].total += 1;
-          if (d.isCompleted) map[key].completed += 1;
+          const bucket = (map[key] ??= { total: 0, completed: 0 });
+          bucket.total += 1;
+          if (d.isCompleted) bucket.completed += 1;
         }
       }
       if (active) setYearlyBreakdownMap(map);
-    })();
+    })().catch(reportError);
     return () => {
       active = false;
     };
   }, [zoomLevel, filteredGoals]);
+
+  const activitiesByDate = useMemo(() => {
+    const map = new Map<string, ActivityLogWithDetails[]>();
+    for (const a of periodActivities) {
+      const list = map.get(a.date);
+      if (list) list.push(a);
+      else map.set(a.date, [a]);
+    }
+    return map;
+  }, [periodActivities]);
 
   const searchDateKeys = useMemo(() => {
     if (!isFilterActive) return [];
@@ -370,16 +452,10 @@ export default function HorizonScreen() {
     filteredRangeTasks.forEach((t) => set.add(t.scheduledDate));
     filteredEvents.forEach((e) => set.add(e.startTime.split('T')[0]));
     periodActivities.forEach((a) => {
-      const matchesSearch =
-        !searchQuery.trim() ||
-        a.activityTitle.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        (a.note ?? '').toLowerCase().includes(searchQuery.toLowerCase());
-      const matchesTags =
-        selectedFilterTagIds.length === 0 || (strictTagFilter ? selectedFilterTagIds.every((id) => a.tagIds.includes(id)) : selectedFilterTagIds.some((id) => a.tagIds.includes(id)));
-      if (matchesSearch && matchesTags) set.add(a.date);
+      if (matchesActivityFilter(a)) set.add(a.date);
     });
     return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [isFilterActive, filteredRangeTasks, filteredEvents, periodActivities, searchQuery, selectedFilterTagIds]);
+  }, [isFilterActive, filteredRangeTasks, filteredEvents, periodActivities, matchesActivityFilter]);
 
   const singleDayTasks = useMemo(
     () => filteredRangeTasks.filter((t) => t.scheduledDate === selectedDayStr),
@@ -392,14 +468,18 @@ export default function HorizonScreen() {
   );
 
   const singleDayActivities = useMemo(
-    () => periodActivities.filter((a) => a.date === selectedDayStr),
-    [periodActivities, selectedDayStr]
+    () => activitiesByDate.get(selectedDayStr) ?? [],
+    [activitiesByDate, selectedDayStr]
   );
 
   const singleDayEvents = useMemo(
     () => filteredEvents.filter((e) => e.startTime.startsWith(selectedDayStr)),
     [filteredEvents, selectedDayStr]
   );
+
+  // -------------------------------------------------------------------------
+  // Navigation + actions
+  // -------------------------------------------------------------------------
 
   const navPrev = () => {
     setAnchorDate((d) =>
@@ -437,9 +517,10 @@ export default function HorizonScreen() {
     await loadData();
   };
 
+  // Toggling a habit needs neither decomposition nor a range reload.
   const handleToggleHabit = async (habitId: number) => {
     await logHabitCompletion(habitId, selectedDayStr);
-    await loadData();
+    await loadHabits();
   };
 
   const toggleSelectTask = (id: number) => {
@@ -477,39 +558,78 @@ export default function HorizonScreen() {
           text: 'Delete',
           style: 'destructive',
           onPress: async () => {
-            for (const id of selectedIds) await deleteTaskCascade(id);
-            exitSelectionMode();
-            loadData();
+            try {
+              for (const id of selectedIds) await deleteTaskCascade(id);
+              exitSelectionMode();
+              await loadData();
+            } catch (error) {
+              reportError(error);
+            }
           },
         },
       ]
     );
   };
 
-  const loadCustomGoals = useCallback(async () => {
-    const list = await getAllCustomGoals();
-    setCustomGoals(list);
-    const progressionGoals = list.filter(taskHasProgress);
-    const hybridGoals = list.filter((t) => t.type === 'Hybrid');
-    const countGoals = list.filter((t) => t.occurrenceTarget != null && t.occurrenceTarget > 0);
-    const [progressEntries, subtaskEntries, countEntries] = await Promise.all([
-      Promise.all(progressionGoals.map(async (t) => [t.id, await getEffectiveProgress(t.id)] as const)),
-      Promise.all(hybridGoals.map(async (t) => [t.id, await getSubtaskCounts(t.id)] as const)),
-      Promise.all(countGoals.map(async (t) => [t.id, await getCompletedOccurrenceCount(t.id)] as const)),
-    ]);
-    setCustomGoalProgress(Object.fromEntries(progressEntries));
-    setCustomGoalSubtasks(Object.fromEntries(subtaskEntries));
-    setCustomGoalOccurrences(Object.fromEntries(countEntries));
-  }, []);
-
-  useFocusEffect(
-    useCallback(() => {
-      loadCustomGoals();
-    }, [loadCustomGoals])
-  );
-
   const activeModalRef =
     zoomLevel === 'week' ? weeklyModalRef : zoomLevel === 'month' ? monthlyModalRef : yearlyModalRef;
+
+  // -------------------------------------------------------------------------
+  // Render helpers
+  // -------------------------------------------------------------------------
+
+  const openProgressSheet = (task: TaskRow) => {
+    setLoggingTask(task);
+    progressSheetRef.current?.expand();
+  };
+
+  const renderTaskCard = (task: TaskRow) => (
+    <TaskCard
+      key={task.id}
+      task={task as any}
+      onToggle={() => handleToggleTask(task.id)}
+      onProgressChanged={loadData}
+      onLogProgress={() => openProgressSheet(task)}
+      currentProgress={progressMap[task.id]}
+      pace={paceMap[task.id]}
+      subtaskCount={subtaskMap[task.id]}
+      isExpanded={Boolean(expandedTaskIds[task.id])}
+      onToggleExpand={() => setExpandedTaskIds((prev) => ({ ...prev, [task.id]: !prev[task.id] }))}
+      onSubtasksCountUpdate={(taskId, comp, tot) =>
+        setSubtaskMap((prev) => ({ ...prev, [taskId]: { completed: comp, total: tot } }))
+      }
+      selectionMode={selectionMode}
+      isSelected={selectedIds.includes(task.id)}
+      onLongPressCard={() => handleLongPressTask(task)}
+      onToggleSelect={() => toggleSelectTask(task.id)}
+    />
+  );
+
+  const renderDots = (dStr: string, stats?: { total: number; completed: number }) => {
+    let dotColor = 'transparent';
+    if (stats && stats.total > 0) {
+      dotColor =
+        stats.completed === stats.total
+          ? colors.success
+          : stats.completed > 0
+          ? colors.priorityMediumBorder
+          : colors.priorityHighBorder;
+    }
+    return (
+      <View style={{ flexDirection: 'row', gap: 3 }}>
+        <View style={[styles.densityDot, { backgroundColor: dotColor }]} />
+        {projectedDates.has(dStr) && (
+          <View
+            accessibilityLabel="Projected task"
+            style={[
+              styles.densityDot,
+              { backgroundColor: 'transparent', borderWidth: 1, borderColor: colors.accent },
+            ]}
+          />
+        )}
+      </View>
+    );
+  };
 
   return (
     <GestureHandlerRootView style={{ flex: 1 }}>
@@ -671,21 +791,10 @@ export default function HorizonScreen() {
                         <Text style={styles.weekNumText}>{weekNum}</Text>
                       </TouchableOpacity>
                       {weekDays.map((cell, index) => {
-                        const dStr = format(cell, 'yyyy-MM-dd');
-                        const stats = densityMap[dStr];
+                        const dStr = weekDayStrs[index];
                         const isSelected = dStr === selectedDayStr;
                         const isToday = dStr === todayStr;
                         const isOutsideMonth = !isSameMonth(cell, anchorDate);
-
-                        let dotColor = 'transparent';
-                        if (stats && stats.total > 0) {
-                          dotColor =
-                            stats.completed === stats.total
-                              ? colors.success
-                              : stats.completed > 0
-                              ? colors.priorityMediumBorder
-                              : colors.priorityHighBorder;
-                        }
 
                         return (
                           <TouchableOpacity
@@ -708,10 +817,7 @@ export default function HorizonScreen() {
                             >
                               {format(cell, 'd')}
                             </Text>
-                            <View style={{ flexDirection: 'row', gap: 3 }}>
-                              <View style={[styles.densityDot, { backgroundColor: dotColor }]} />
-                              {projectedOccurrences.some(g => g.date === dStr) && <View accessibilityLabel="Projected task" style={[styles.densityDot, { backgroundColor: 'transparent', borderWidth: 1, borderColor: colors.accent }]} />}
-                            </View>
+                            {renderDots(dStr, densityMap[dStr])}
                           </TouchableOpacity>
                         );
                       })}
@@ -723,19 +829,8 @@ export default function HorizonScreen() {
               <View style={[styles.gridContainer, styles.gridContainerWeek]}>
                 {gridCells.map((cell, index) => {
                   const dStr = format(cell, 'yyyy-MM-dd');
-                  const stats = densityMap[dStr];
                   const isSelected = dStr === selectedDayStr;
                   const isToday = dStr === todayStr;
-
-                  let dotColor = 'transparent';
-                  if (stats && stats.total > 0) {
-                    dotColor =
-                      stats.completed === stats.total
-                        ? colors.success
-                        : stats.completed > 0
-                        ? colors.priorityMediumBorder
-                        : colors.priorityHighBorder;
-                  }
 
                   return (
                     <TouchableOpacity
@@ -745,10 +840,7 @@ export default function HorizonScreen() {
                       activeOpacity={0.7}
                     >
                       <Text style={[styles.cellNum, isSelected && styles.cellNumSelected]}>{format(cell, 'd')}</Text>
-                      <View style={{ flexDirection: 'row', gap: 3 }}>
-                              <View style={[styles.densityDot, { backgroundColor: dotColor }]} />
-                              {projectedOccurrences.some(g => g.date === dStr) && <View accessibilityLabel="Projected task" style={[styles.densityDot, { backgroundColor: 'transparent', borderWidth: 1, borderColor: colors.accent }]} />}
-                            </View>
+                      {renderDots(dStr, densityMap[dStr])}
                     </TouchableOpacity>
                   );
                 })}
@@ -756,7 +848,10 @@ export default function HorizonScreen() {
             )}
           </View>
 
-          <Text style={{ color: colors.textMuted, paddingHorizontal: 16 }}>Hollow dot: projected work · Solid dot: scheduled work</Text>
+          <Text style={{ color: colors.textMuted, paddingHorizontal: 16 }}>
+            Hollow dot: projected work · Solid dot: scheduled work
+          </Text>
+
           {/* Period Goals Section with inline + button */}
           <View style={styles.sectionBlock}>
             <View style={styles.sectionHeaderLine}>
@@ -790,7 +885,7 @@ export default function HorizonScreen() {
                   onChanged={loadData}
                   key={task.id}
                   task={task}
-                  onLogProgress={goal => { setLoggingTask(goal); progressSheetRef.current?.expand(); }}
+                  onLogProgress={openProgressSheet}
                   scopeLabel={zoomLevel}
                   effectiveProgress={goalProgress[task.id]}
                   completedOccurrences={goalOccurrences[task.id]}
@@ -824,7 +919,15 @@ export default function HorizonScreen() {
               </View>
             </View>
             {customGoals.length === 0 ? (
-              <TouchableOpacity accessibilityRole="button" accessibilityLabel="Create a custom goal" style={styles.emptyCard} onPress={() => { setEditingCustomGoal(null); customModalRef.current?.expand(); }}>
+              <TouchableOpacity
+                accessibilityRole="button"
+                accessibilityLabel="Create a custom goal"
+                style={styles.emptyCard}
+                onPress={() => {
+                  setEditingCustomGoal(null);
+                  customModalRef.current?.expand();
+                }}
+              >
                 <Ionicons name="flag-outline" size={20} color={colors.textMuted} style={{ opacity: 0.5 }} />
                 <Text style={styles.emptyCardText}>No custom goals set.</Text>
                 <Text style={styles.emptyCardText}>Tap to choose your own dates.</Text>
@@ -835,7 +938,7 @@ export default function HorizonScreen() {
                   onChanged={loadData}
                   key={goal.id}
                   task={goal}
-                  onLogProgress={goal => { setLoggingTask(goal); progressSheetRef.current?.expand(); }}
+                  onLogProgress={openProgressSheet}
                   scopeLabel="custom"
                   effectiveProgress={customGoalProgress[goal.id]}
                   completedOccurrences={customGoalOccurrences[goal.id]}
@@ -851,8 +954,12 @@ export default function HorizonScreen() {
                         text: 'Delete',
                         style: 'destructive',
                         onPress: async () => {
-                          await deleteTaskCascade(goal.id);
-                          await loadCustomGoals();
+                          try {
+                            await deleteTaskCascade(goal.id);
+                            await loadCustomGoals();
+                          } catch (error) {
+                            reportError(error);
+                          }
                         },
                       },
                     ]);
@@ -874,16 +981,7 @@ export default function HorizonScreen() {
                 searchDateKeys.map((dateKey) => {
                   const tasksOnDay = filteredRangeTasks.filter((t) => t.scheduledDate === dateKey);
                   const eventsOnDay = filteredEvents.filter((e) => e.startTime.startsWith(dateKey));
-                  const activitiesOnDay = periodActivities.filter((a) => {
-                    const matchesDate = a.date === dateKey;
-                    const matchesSearch =
-                      !searchQuery.trim() ||
-                      a.activityTitle.toLowerCase().includes(searchQuery.toLowerCase()) ||
-                      (a.note ?? '').toLowerCase().includes(searchQuery.toLowerCase());
-                    const matchesTags =
-                      selectedFilterTagIds.length === 0 || (strictTagFilter ? selectedFilterTagIds.every((id) => a.tagIds.includes(id)) : selectedFilterTagIds.some((id) => a.tagIds.includes(id)));
-                    return matchesDate && matchesSearch && matchesTags;
-                  });
+                  const activitiesOnDay = (activitiesByDate.get(dateKey) ?? []).filter(matchesActivityFilter);
 
                   return (
                     <View key={dateKey} style={styles.dayGroupContainer}>
@@ -932,29 +1030,7 @@ export default function HorizonScreen() {
                             marginTop: eventsOnDay.length > 0 || activitiesOnDay.length > 0 ? 6 : 0,
                           }}
                         >
-                          {tasksOnDay.map((task) => (
-                            <TaskCard
-                              key={task.id}
-                              task={task as any}
-                              onToggle={() => handleToggleTask(task.id)}
-                              onProgressChanged={loadData}
-                              onLogProgress={() => { setLoggingTask(task); progressSheetRef.current?.expand(); }}
-                  currentProgress={progressMap[task.id]}
-                              pace={paceMap[task.id]}
-                              subtaskCount={subtaskMap[task.id]}
-                              isExpanded={Boolean(expandedTaskIds[task.id])}
-                              onToggleExpand={() =>
-                                setExpandedTaskIds((prev) => ({ ...prev, [task.id]: !prev[task.id] }))
-                              }
-                              onSubtasksCountUpdate={(taskId, comp, tot) =>
-                                setSubtaskMap((prev) => ({ ...prev, [taskId]: { completed: comp, total: tot } }))
-                              }
-                              selectionMode={selectionMode}
-                              isSelected={selectedIds.includes(task.id)}
-                              onLongPressCard={() => handleLongPressTask(task)}
-                              onToggleSelect={() => toggleSelectTask(task.id)}
-                            />
-                          ))}
+                          {tasksOnDay.map(renderTaskCard)}
                         </View>
                       )}
                     </View>
@@ -1050,29 +1126,7 @@ export default function HorizonScreen() {
                     <Text style={styles.emptyNotice}>No tasks scheduled or projected for this day.</Text>
                   ) : (
                     <View style={{ gap: 8 }}>
-                      {singleDayTasks.map((task) => (
-                        <TaskCard
-                          key={task.id}
-                          task={task as any}
-                          onToggle={() => handleToggleTask(task.id)}
-                          onProgressChanged={loadData}
-                          onLogProgress={() => { setLoggingTask(task); progressSheetRef.current?.expand(); }}
-                  currentProgress={progressMap[task.id]}
-                          pace={paceMap[task.id]}
-                          subtaskCount={subtaskMap[task.id]}
-                          isExpanded={Boolean(expandedTaskIds[task.id])}
-                          onToggleExpand={() =>
-                            setExpandedTaskIds((prev) => ({ ...prev, [task.id]: !prev[task.id] }))
-                          }
-                          onSubtasksCountUpdate={(taskId, comp, tot) =>
-                            setSubtaskMap((prev) => ({ ...prev, [taskId]: { completed: comp, total: tot } }))
-                          }
-                          selectionMode={selectionMode}
-                          isSelected={selectedIds.includes(task.id)}
-                          onLongPressCard={() => handleLongPressTask(task)}
-                          onToggleSelect={() => toggleSelectTask(task.id)}
-                        />
-                      ))}
+                      {singleDayTasks.map(renderTaskCard)}
 
                       {singleDayGhosts.map((ghost, index) => (
                         <GhostTaskCard
@@ -1132,9 +1186,16 @@ export default function HorizonScreen() {
         <ProgressLogSheet
           sheetRef={progressSheetRef}
           task={loggingTask}
-          currentProgress={loggingTask ? progressMap[loggingTask.id] ?? goalProgress[loggingTask.id] ?? customGoalProgress[loggingTask.id] ?? 0 : 0}
+          currentProgress={
+            loggingTask
+              ? progressMap[loggingTask.id] ?? goalProgress[loggingTask.id] ?? customGoalProgress[loggingTask.id] ?? 0
+              : 0
+          }
           pace={loggingTask ? paceMap[loggingTask.id] : undefined}
-          onLogged={() => { loadData(); loadCustomGoals(); }}
+          onLogged={() => {
+            loadData().catch(reportError);
+            loadCustomGoals().catch(reportError);
+          }}
           onClose={() => setLoggingTask(null)}
         />
         <NoteSheet
